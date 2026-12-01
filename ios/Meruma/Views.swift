@@ -156,6 +156,7 @@ struct IssueView: View {
     @State private var issue: Issue?
     @State private var failed = false
     @State private var showFull = ProcessInfo.processInfo.arguments.contains("-full")
+    @State private var askTarget: AskTarget?
 
     var body: some View {
         Group {
@@ -172,6 +173,7 @@ struct IssueView: View {
             issue = await store.loadIssue(id)
             failed = issue == nil
             if issue != nil { store.markRead(id) }
+            await store.refreshPenAnswers()
         }
     }
 
@@ -191,8 +193,10 @@ struct IssueView: View {
                     if !showFull { summaryBlock(i.summary) }
 
                     ForEach(i.articles) { a in
-                        articleBlock(a).id(a.idx)
+                        articleBlock(i, a).id(a.idx)
                     }
+
+                    PenQASection(issueID: i.id)
 
                     LearningBox(issueID: i.id, issueTitle: "\(i.newsletter_name)　\(i.numberLabel)　\(i.title)")
 
@@ -202,6 +206,20 @@ struct IssueView: View {
                     }
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Button { askTarget = AskTarget(articleIdx: nil) } label: {
+                    Label("ペンに聞く", systemImage: "bubble.left.and.text.bubble.right")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
+                .clipShape(Capsule())
+                .shadow(radius: 4, y: 2)
+                .padding(16)
+            }
+            .sheet(item: $askTarget) { target in
+                AskPenSheet(issue: i, article: target.articleIdx.flatMap { idx in i.articles.first { $0.idx == idx } })
             }
             .onAppear {
                 if let f = focusIdx { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { withAnimation { proxy.scrollTo(f, anchor: .top) } } }
@@ -233,7 +251,7 @@ struct IssueView: View {
         }
     }
 
-    private func articleBlock(_ a: IssueArticle) -> some View {
+    private func articleBlock(_ i: Issue, _ a: IssueArticle) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
             Text(a.title).font(.title3.bold()).lineSpacing(5)
@@ -253,6 +271,158 @@ struct IssueView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) { Text("・"); Text(p).lineSpacing(6) }
                         .font(.callout).foregroundStyle(.secondary)
                 }
+            }
+            Button { askTarget = AskTarget(articleIdx: a.idx) } label: {
+                Label("この記事についてペンに聞く", systemImage: "bubble.left")
+                    .font(.subheadline)
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+}
+
+struct AskTarget: Identifiable {
+    let articleIdx: Int?
+    var id: Int { articleIdx ?? -1 }
+}
+
+// MARK: ペンに聞く（質問シートとQ&Aスレッド）
+struct AskPenSheet: View {
+    @EnvironmentObject var store: Store
+    @Environment(\.dismiss) private var dismiss
+    let issue: Issue
+    let article: IssueArticle?
+    @State private var questionText = ""
+    @State private var includeFullText = false
+    @State private var sent = false
+
+    private let templates = ["要約して", "背景・前提を解説して", "別視点／反論はある？",
+                             "自分の仕事（アルカド事業推進部）に関係あるところは？", "この固有名詞・出来事について教えて"]
+
+    private var quote: String? {
+        guard let article else { return nil }
+        return "【\(article.title)】\n\(article.summary)"
+    }
+    private var fullText: String { article?.body ?? issue.full_text }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if sent {
+                    Section {
+                        Label("ペンに送ったよ。急ぎならチャットで『メルマガの質問見て』って言ってね", systemImage: "paperplane.fill")
+                            .lineSpacing(5)
+                        if !store.penTokenSet {
+                            Text("※トークン未設定のため、まだ送信できていません（端末内に「送信待ち」で保存済み）。設定タブでトークンを入れると送れます。")
+                                .font(.footnote).foregroundStyle(.orange).lineSpacing(4)
+                        }
+                    }
+                } else {
+                    Section("質問") {
+                        TextField("ペンへの質問", text: $questionText, axis: .vertical).lineLimit(2...6)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(templates, id: \.self) { t in
+                                    Button(t) { questionText = t }.buttonStyle(.bordered).controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+                    Section("一緒に送る内容") {
+                        LabeledContent("メルマガ", value: issue.newsletter_name)
+                        LabeledContent("号", value: issue.title)
+                        if let article { LabeledContent("記事", value: article.title) }
+                        if quote != nil {
+                            Text("引用として、この記事の要約が付きます").font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Toggle("本文全文を一緒に送る", isOn: $includeFullText)
+                        if includeFullText {
+                            Text("有料メルマガの全文が平文で連携リポ（Private）に保存されます。必要なときだけONにしてください。")
+                                .font(.footnote).foregroundStyle(.orange).lineSpacing(4)
+                        }
+                        if !store.penTokenSet {
+                            Text("トークンが未設定です。送っても端末内に「送信待ち」で残ります（設定タブで設定できます）。")
+                                .font(.footnote).foregroundStyle(.orange).lineSpacing(4)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("ペンに聞く")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(sent ? "閉じる" : "キャンセル") { dismiss() } }
+                if !sent {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("ペンに送る") { Task { await send() } }
+                            .disabled(questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.penBusy)
+                    }
+                }
+            }
+        }
+    }
+
+    private func send() async {
+        let qid = Store.makePenQuestionID()
+        let hasContext = quote != nil || includeFullText
+        let question = PenQuestion(
+            id: qid,
+            createdAt: ISO8601DateFormatter().string(from: Date()),
+            article: PenArticleRef(newsletter: issue.newsletter_name, title: issue.title,
+                                   issueId: issue.id, date: issue.date,
+                                   articleIdx: article?.idx, articleTitle: article?.title),
+            question: questionText.trimmingCharacters(in: .whitespacesAndNewlines),
+            quote: quote,
+            hasFullText: includeFullText,
+            contextFile: hasContext ? "questions/\(qid).md" : nil)
+        var context: String? = nil
+        if hasContext {
+            var parts = ["# 質問の文脈", "", "- メルマガ: \(issue.newsletter_name)", "- 号: \(issue.title)", "- 日付: \(issue.date)"]
+            if let quote { parts += ["", "## 引用（記事の要約）", "", quote] }
+            if includeFullText { parts += ["", "## 本文全文", "", fullText] }
+            context = parts.joined(separator: "\n")
+        }
+        await store.askPen(question: question, contextText: context)
+        sent = true
+    }
+}
+
+struct PenQASection: View {
+    @EnvironmentObject var store: Store
+    let issueID: String
+    var body: some View {
+        let entries = store.penEntries(for: issueID)
+        VStack(alignment: .leading, spacing: 12) {
+            Divider()
+            HStack {
+                Label("ペンへの質問", systemImage: "bubble.left.and.text.bubble.right").font(.headline)
+                Spacer()
+                if entries.contains(where: { $0.status == "waiting" || $0.status == "queued" }) {
+                    Button("回答を確認") { Task { await store.refreshPenAnswers() } }
+                        .font(.subheadline)
+                }
+            }
+            if entries.isEmpty {
+                Text("気になったら「ペンに聞く」から質問できます").font(.footnote).foregroundStyle(.secondary)
+            }
+            ForEach(entries) { e in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(e.question.question).font(.subheadline.weight(.semibold)).lineSpacing(4)
+                        Spacer()
+                        Text(e.statusLabel).font(.caption.weight(.medium))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    if let a = e.answer {
+                        Text(a).font(.body).lineSpacing(6).textSelection(.enabled)
+                    }
+                    if e.status == "failed" {
+                        Button("再送する") { Task { await store.resendPen(questionID: e.id) } }
+                            .font(.subheadline)
+                    }
+                }
+                .padding(12)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
             }
         }
     }
@@ -335,8 +505,26 @@ struct FlowLayout: Layout {
 struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State private var copied = false
+    @State private var penTokenInput = ""
     var body: some View {
         Form {
+            Section("ペンに聞く") {
+                LabeledContent("連携トークン", value: store.penTokenSet ? "設定済み" : "未設定")
+                SecureField("トークンを貼り付け", text: $penTokenInput)
+                    .font(.system(.footnote, design: .monospaced))
+                HStack {
+                    Button("保存") {
+                        store.setPenToken(penTokenInput)
+                        penTokenInput = ""
+                    }.disabled(penTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if store.penTokenSet {
+                        Spacer()
+                        Button("削除", role: .destructive) { store.setPenToken("") }
+                    }
+                }
+                Text("対象を meruma-questions リポだけに絞った Fine-grained token（Contents: Read and Write）を入れてください。トークンはこの端末の Keychain にだけ保存されます。")
+                    .font(.footnote).foregroundStyle(.secondary).lineSpacing(4)
+            }
             Section("通知") {
                 LabeledContent("許可の状態", value: store.notifStatus)
                 VStack(alignment: .leading, spacing: 8) {
