@@ -129,6 +129,7 @@ enum PenGitHub {
                 continue
             }
         }
+        throw NSError(domain: "penGH", code: 409)
     }
 
     /// 回答の取り込み。questions.json の questionResults を見て、答えが付いた分の本文を返す。
@@ -177,7 +178,6 @@ enum KeychainToken {
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data else { return nil }
-        query.removeAll()
         return String(data: data, encoding: .utf8)
     }
 }
