@@ -18,6 +18,9 @@ final class Store: ObservableObject {
     @Published var deviceToken: String
     @Published var notifStatus: String = "確認中"
     @Published var notes: [String: Learning] = [:]
+    @Published var penEntries: [PenQAEntry] = []
+    @Published var penTokenSet: Bool = PenGitHub.hasToken
+    @Published var penBusy = false
 
     private let readKey = "readIssueIDs"
     private let updatedKey = "lastUpdated"
@@ -34,6 +37,7 @@ final class Store: ObservableObject {
         dir = base
         loadLocal()
         loadNotes()
+        loadPenEntries()
         shareWithLifeLog()
     }
 
@@ -67,6 +71,93 @@ final class Store: ObservableObject {
         if let data = try? JSONEncoder().encode(list) {
             UserDefaults(suiteName: Self.lifeLogGroup)?.set(data, forKey: Self.sharedLearningsKey)
         }
+    }
+
+    // MARK: ペンに聞く（B案。質問は端末内に保持し、送信した分だけ専用リポへ送る）
+    private var penURL: URL { dir.deletingLastPathComponent().appendingPathComponent("penqa.json") }
+
+    private func loadPenEntries() {
+        guard let data = try? Data(contentsOf: penURL),
+              let list = try? JSONDecoder().decode([PenQAEntry].self, from: data) else { return }
+        penEntries = list
+    }
+
+    private func savePenEntries() {
+        if let data = try? JSONEncoder().encode(penEntries) {
+            try? data.write(to: penURL, options: [.atomic, .completeFileProtection])
+        }
+    }
+
+    func penEntries(for issueID: String) -> [PenQAEntry] {
+        penEntries.filter { $0.question.article.issueId == issueID }
+            .sorted { $0.question.createdAt < $1.question.createdAt }
+    }
+
+    func setPenToken(_ token: String) {
+        PenGitHub.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        penTokenSet = PenGitHub.hasToken
+    }
+
+    static func makePenQuestionID() -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "Asia/Tokyo")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return "mq-\(f.string(from: Date()))-\(UUID().uuidString.prefix(6).lowercased())"
+    }
+
+    /// 質問を端末に記録して送信を試みる。失敗したら「送信失敗」のまま残し、再送できる。
+    func askPen(question: PenQuestion, contextText: String?) async {
+        penEntries.append(PenQAEntry(question: question, status: "queued", answer: nil, contextText: contextText))
+        savePenEntries()
+        await sendPen(questionID: question.id, contextText: contextText)
+    }
+
+    func resendPen(questionID: String) async {
+        let ctx = penEntries.first(where: { $0.id == questionID })?.contextText
+        await sendPen(questionID: questionID, contextText: ctx)
+    }
+
+    private func sendPen(questionID: String, contextText: String?) async {
+        guard PenGitHub.hasToken, let idx = penEntries.firstIndex(where: { $0.id == questionID }) else { return }
+        penBusy = true
+        defer { penBusy = false }
+        do {
+            try await PenGitHub.send(question: penEntries[idx].question, contextText: contextText)
+            if let i = penEntries.firstIndex(where: { $0.id == questionID }), penEntries[i].status != "answered" {
+                penEntries[i].status = "waiting"
+            }
+        } catch {
+            if let i = penEntries.firstIndex(where: { $0.id == questionID }) {
+                penEntries[i].status = "failed"
+            }
+        }
+        savePenEntries()
+    }
+
+    /// 回答を取り込む（号を開いたとき・スレッドの「回答を確認」ボタン）
+    func refreshPenAnswers() async {
+        guard PenGitHub.hasToken, penEntries.contains(where: { $0.status == "waiting" || $0.status == "queued" }) else { return }
+        // 送信待ちが残っていれば先に送る
+        for e in penEntries where e.status == "queued" {
+            await sendPen(questionID: e.id, contextText: e.contextText)
+        }
+        guard let results = try? await PenGitHub.fetchResults() else { return }
+        var changed = false
+        for r in results {
+            guard let i = penEntries.firstIndex(where: { $0.id == r.questionId }) else { continue }
+            if r.status == "answered", let path = r.answerFile,
+               let text = try? await PenGitHub.fetchAnswer(path), let text {
+                penEntries[i].answer = text
+                penEntries[i].status = "answered"
+                changed = true
+            } else if r.status == "failed" {
+                penEntries[i].status = "answered"
+                penEntries[i].answer = penEntries[i].answer ?? "（ペンが回答できませんでした。理由はチャットで聞いてください）"
+                changed = true
+            }
+        }
+        if changed { savePenEntries() }
     }
 
     // MARK: 読み込み（キャッシュ → サンプル）
