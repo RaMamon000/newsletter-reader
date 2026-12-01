@@ -1,0 +1,133 @@
+name: TestFlight
+
+on:
+  workflow_dispatch:
+
+jobs:
+  upload:
+    name: Archive and upload to TestFlight
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$XCODE26" ]; then
+            echo "::error::No Xcode 26 on this runner"
+            exit 1
+          fi
+          echo "Selecting $XCODE26"
+          sudo xcode-select -s "$XCODE26/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Secrets.swift
+        env:
+          MERUMA_DATA_KEY: ${{ secrets.MERUMA_DATA_KEY }}
+        run: |
+          python3 - <<'PYEOF'
+          import base64, os, pathlib
+          raw = os.environ["MERUMA_DATA_KEY"].strip()
+          try:
+              key = base64.b64decode(raw, validate=True)
+          except Exception:
+              print("::error::MERUMA_DATA_KEY is not valid base64")
+              raise SystemExit(1)
+          if len(key) != 32:
+              print("::error::MERUMA_DATA_KEY must decode to 32 bytes")
+              raise SystemExit(1)
+          content = "enum Secrets {\n    static let dataKeyBase64 = \"" + raw + "\"\n}\n"
+          pathlib.Path("Meruma/Secrets.swift").write_text(content)
+          print("Secrets.swift generated")
+          PYEOF
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, pathlib
+          raw = os.environ["ASC_KEY_P8"].replace("\\n", "\n").replace("\r", "")
+          m = re.search(r"-----BEGIN PRIVATE KEY-----(.*?)-----END PRIVATE KEY-----", raw, re.S)
+          body = re.sub(r"\s+", "", m.group(1)) if m else re.sub(r"\s+", "", raw)
+          lines = [body[i:i+64] for i in range(0, len(body), 64)]
+          key = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+          path = pathlib.Path.home() / "private_keys" / ("AuthKey_" + os.environ["ASC_KEY_ID"] + ".p8")
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(key)
+          print(len(key), len(body))
+          PYEOF
+
+      - name: Archive
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Meruma.xcodeproj \
+            -scheme Meruma \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Meruma.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/private_keys/AuthKey_$ASC_KEY_ID.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            | tee "$RUNNER_TEMP/archive.log"
+
+      - name: Export IPA
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Meruma.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist ExportOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/private_keys/AuthKey_$ASC_KEY_ID.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            | tee "$RUNNER_TEMP/export.log"
+
+      - name: Upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          IPA_PATH=$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)
+          xcrun altool --upload-app \
+            -f "$IPA_PATH" \
+            -t ios \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID" \
+            2>&1 | tee "$RUNNER_TEMP/upload.log"
+          grep -q "UPLOAD SUCCEEDED" "$RUNNER_TEMP/upload.log"
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testflight-logs
+          path: |
+            ${{ runner.temp }}/archive.log
+            ${{ runner.temp }}/export.log
+            ${{ runner.temp }}/upload.log
+          if-no-files-found: ignore
