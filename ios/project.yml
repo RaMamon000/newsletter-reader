@@ -24,6 +24,8 @@ targets:
       path: Meruma/Info.plist
       properties:
         UIBackgroundModes: [remote-notification]
+        ITSAppUsesNonExemptEncryption: NO
+        UIRequiresFullScreen: YES
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ramamon.newsletter
