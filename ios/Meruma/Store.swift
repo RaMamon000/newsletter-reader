@@ -146,11 +146,14 @@ final class Store: ObservableObject {
         var changed = false
         for r in results {
             guard let i = penEntries.firstIndex(where: { $0.id == r.questionId }) else { continue }
-            if r.status == "answered", let path = r.answerFile,
-               let text = try? await PenGitHub.fetchAnswer(path), let text {
-                penEntries[i].answer = text
-                penEntries[i].status = "answered"
-                changed = true
+            if r.status == "answered", let path = r.answerFile {
+                let fetched: String?
+                do { fetched = try await PenGitHub.fetchAnswer(path) } catch { fetched = nil }
+                if let text = fetched {
+                    penEntries[i].answer = text
+                    penEntries[i].status = "answered"
+                    changed = true
+                }
             } else if r.status == "failed" {
                 penEntries[i].status = "answered"
                 penEntries[i].answer = penEntries[i].answer ?? "（ペンが回答できませんでした。理由はチャットで聞いてください）"
